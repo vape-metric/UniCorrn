@@ -109,7 +109,6 @@ def interpolate_pos_embed(model, checkpoint_model):
 try:
     from unicorrn.model.embedder.curope import cuRoPE2D
     RoPE2D = cuRoPE2D
-    print('cuda-compiled RoPE2d successfully loaded!!')
 except ImportError:
     print('Warning, cannot find cuda-compiled version of RoPE2D, using a slow pytorch version instead')
 
@@ -309,5 +308,7 @@ class InvertibleLinearPositionEmbedding(nn.Module):
         return self.position_encoder(pos)
 
     def decode(self, feat):
-        W_inv = torch.pinverse(self.position_encoder.weight)
-        return (feat - self.position_encoder.bias) @ W_inv.T
+        # pinverse has no low-precision kernel; the decode stays fp32 under autocast.
+        with torch.autocast(device_type=feat.device.type, enabled=False):
+            W_inv = torch.pinverse(self.position_encoder.weight)
+            return (feat.float() - self.position_encoder.bias) @ W_inv.T

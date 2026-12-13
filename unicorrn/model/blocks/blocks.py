@@ -17,18 +17,20 @@ import collections.abc
 
 import torch
 import torch.nn as nn
+from torch import Tensor
 
 from itertools import repeat
+from . import fa4
+from .attention_kernels import ATTN_KERNEL_KEY, FA4, FLASH, XFORMERS
 from .build import MODULES_REGISTRY
 from .functional import get_functional
-from ...utils.config import configurable
+from ...utils.config import CfgNode, configurable
 
 from unicorrn.utils.vision3d.ops import index_select, knn
 
 try:
     from xformers.ops import memory_efficient_attention, unbind, fmha
 
-    print("xFormers is available.")
     XFORMERS_AVAILABLE = True
 except ImportError:
     print("xFormers is not available.")
@@ -37,7 +39,6 @@ except ImportError:
 try:
     from flash_attn import flash_attn_func
 
-    print("Flash attention is available.")
     FLASH_AVAILABLE = True
 
 
@@ -207,8 +208,14 @@ class EfficientAttention(Attention):
 
 @MODULES_REGISTRY.register(name="crocov2_flash_attn_module")
 class FlashAttention(Attention):
+    available: bool = FLASH_AVAILABLE
+
+    def kernel(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``(B, N, H, D)`` tensors through flash-attn v2, in fp16."""
+        return flash_attention(q, k, v)
+
     def forward(self, x, xpos):
-        if not FLASH_AVAILABLE:
+        if not self.available:
             return super().forward(x, xpos)
 
         B, N, C = x.shape
@@ -224,7 +231,7 @@ class FlashAttention(Attention):
         k = k.permute(0, 2, 1, 3)
         v = v.permute(0, 2, 1, 3)
 
-        x = flash_attention(q, k, v)
+        x = self.kernel(q, k, v)
         x = x.reshape([B, N, C])
 
         x = self.proj(x)
@@ -232,33 +239,74 @@ class FlashAttention(Attention):
         return x
 
 
+@MODULES_REGISTRY.register(name="crocov2_fa4_attn_module")
+class FlashAttention4(FlashAttention):
+    """``FlashAttention`` through the FlashAttention-4 kernel: same fp16 cast, same maths."""
+
+    available: bool = True
+
+    def __init__(
+        self,
+        dim: int,
+        rope: nn.Module | None = None,
+        num_heads: int = 8,
+        qkv_bias: bool = True,
+        attn_drop: float = 0.,
+        proj_drop: float = 0.,
+    ) -> None:
+        """Build the parent after checking the kernel can run; ``attn_drop`` must be 0."""
+        fa4.configure(type(self).__name__, attn_drop)
+        super().__init__(dim, rope=rope, num_heads=num_heads, qkv_bias=qkv_bias,
+                         attn_drop=attn_drop, proj_drop=proj_drop)
+
+    def kernel(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """The FlashAttention-4 counterpart of ``FlashAttention.kernel``."""
+        out = fa4.attention(
+            q.to(torch.float16), k.to(torch.float16), v.to(torch.float16), softmax_scale=self.scale
+        )
+        return out.to(torch.float32)
+
+
+ATTENTION_KERNELS: dict[str, type[Attention]] = {
+    XFORMERS: EfficientAttention,
+    FLASH: FlashAttention,
+    FA4: FlashAttention4,
+}
+
+
+def attention_kernel(cfg: CfgNode) -> str:
+    """The kernel a CroCo config asks for: ``ATTN_KERNEL`` if set, else the legacy flash flag.
+
+    Args:
+        cfg: The encoder's config block.
+    """
+    legacy = FLASH if cfg.USE_FLASH_ATTN else XFORMERS
+    return cfg.get(ATTN_KERNEL_KEY, legacy)
+
+
 @MODULES_REGISTRY.register(name="crocov2_encoder_block")
 class Block(nn.Module):
 
     @configurable
     def __init__(self, dim, num_heads, mlp_ratio=4., qkv_bias=True, drop=0., attn_drop=0.,
-                 drop_path=0., act_layer="gelu", norm_layer=nn.LayerNorm, rope=None, use_flash_attn=False):
+                 drop_path=0., act_layer="gelu", norm_layer=nn.LayerNorm, rope=None,
+                 attn_kernel: str = XFORMERS):
         super().__init__()
         self.norm1 = norm_layer(dim)
 
-        if use_flash_attn:
-            self.attn = FlashAttention(
-                dim,
-                rope=rope,
-                num_heads=num_heads,
-                qkv_bias=qkv_bias,
-                attn_drop=attn_drop,
-                proj_drop=drop
+        if attn_kernel not in ATTENTION_KERNELS:
+            raise ValueError(
+                f"Unknown attention kernel {attn_kernel!r}; "
+                f"expected one of {sorted(ATTENTION_KERNELS)}"
             )
-        else:
-            self.attn = EfficientAttention(
-                dim,
-                rope=rope,
-                num_heads=num_heads,
-                qkv_bias=qkv_bias,
-                attn_drop=attn_drop,
-                proj_drop=drop
-            )
+        self.attn = ATTENTION_KERNELS[attn_kernel](
+            dim,
+            rope=rope,
+            num_heads=num_heads,
+            qkv_bias=qkv_bias,
+            attn_drop=attn_drop,
+            proj_drop=drop
+        )
 
         # NOTE: drop path for stochastic depth, we shall see if this is better than dropout here
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
@@ -277,7 +325,7 @@ class Block(nn.Module):
             "attn_drop": cfg.ATTN_DROP_OUT,
             "drop": cfg.DROP_OUT,
             "drop_path": cfg.DROP_PATH,
-            "use_flash_attn": cfg.USE_FLASH_ATTN
+            "attn_kernel": attention_kernel(cfg)
         }
 
     def forward(self, x, xpos):
@@ -303,20 +351,20 @@ class GaussianKNNSample(nn.Module):
         )
 
 
-def knn_sample_3d(
-        input_t, coord_t, sample_coord, k, sigma, return_indices=False, eps=1e-8
-):
+def knn_sample_3d(input_t, coord_t, sample_coord, k, sigma, return_indices=False):
     """
     KNN sample a 3D point cloud, CANNOT handle batched data
+
+    Each sample point averages its k nearest points with the Gaussian weights
+    exp(-d^2 / 2 sigma^2) normalised over the k, computed as a softmax of -d^2 / 2 sigma^2:
+    the same weights, without the underflow that shrinks them to zero once every
+    neighbour lies more than ~6 sigma away.
     """
     # N_sample, k
     knn_distances, knn_indices = knn(
         sample_coord.float(), coord_t.float(), k, return_distance=True
     )
-    sample_weights = torch.exp(-(knn_distances ** 2) / (2 * sigma ** 2))
-    sample_weights_norm = sample_weights / (
-            torch.sum(sample_weights, dim=-1, keepdim=True) + eps
-    )
+    sample_weights_norm = torch.softmax(-(knn_distances ** 2) / (2 * sigma ** 2), dim=-1)
 
     sample_input = index_select(input_t, knn_indices, dim=0)
     if return_indices:

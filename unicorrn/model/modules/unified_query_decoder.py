@@ -1,19 +1,54 @@
+"""DETR-style query matching decoder with dual appearance+positional streams.
+
+The decoder iterates point/image queries against fixed image memory using
+Gaussian attention (L2-distance kernel via xformers). Three value streams
+share one attention matrix: appearance features, positional embeddings, and
+raw coordinate residuals for deep supervision. The frustum fork adds a
+per-layer ``FrustumHead`` on the pcd→img path.
+"""
+
 from functools import partial
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+from torch.utils.checkpoint import checkpoint
+
+from ..grad_ckpt import grad_checkpointing_enabled
 
 from ...utils.config import configurable
-from ..blocks import DualStreamQueryDecoderBlock, GaussianKNNSample, Mlp
+from ..blocks import DualStreamQueryDecoderBlock, FrustumHead, GaussianKNNSample, Mlp
 from ..blocks.utils import freeze_modules, offset2batch
 from ..embedder import InvertibleLinearPositionEmbedding
 from .build import DECODER_REGISTRY
 
 
+def _declone(x):
+    """Clone inference-mode tensors so checkpoint can save them for backward."""
+    return x.clone() if torch.is_tensor(x) and torch.is_inference(x) else x
+
+
+def _ckpt(training, fn, *args, **kwargs):
+    """Gradient-checkpoint ``fn`` during training (recompute in backward, save memory)."""
+    needs_grad = any(torch.is_tensor(a) and a.requires_grad for a in args)
+    if not (grad_checkpointing_enabled() and training and torch.is_grad_enabled() and needs_grad):
+        return fn(*args, **kwargs)
+    args = tuple(_declone(a) for a in args)
+    kwargs = {k: _declone(v) for k, v in kwargs.items()}
+    return checkpoint(fn, *args, use_reentrant=False, **kwargs)
+
+
 @DECODER_REGISTRY.register()
 class QueryMatchingDecoder(nn.Module):
+    """Gaussian-attention query decoder; ``block_cls`` selects the attention kernel."""
+
+    block_cls = DualStreamQueryDecoderBlock
+
+    def block_kwargs(self, index):
+        """Per-block constructor extras. Args: index: Block position in the stack."""
+        return {}
+
     @configurable
     def __init__(
         self,
@@ -53,7 +88,7 @@ class QueryMatchingDecoder(nn.Module):
 
         self.query_decoder_blocks = nn.ModuleList(
             [
-                DualStreamQueryDecoderBlock(
+                self.block_cls(
                     dim=project_dim,
                     res_dim=pos_embed_dim,
                     num_heads=num_heads,
@@ -67,12 +102,14 @@ class QueryMatchingDecoder(nn.Module):
                     norm_mem=norm_mem,
                     pos_decoder2d=self.corr_embed_2d,
                     pos_decoder3d=self.corr_embed_3d,
+                    **self.block_kwargs(i),
                 )
                 for i in range(dec_depth)
             ]
         )
 
         self.info_embed = Mlp(project_dim, hidden_features=project_dim, out_features=1)
+        self.frustum_head = FrustumHead(project_dim, pos_embed_dim, coord_dim=2)
         self.last_layer_res_only = last_layer_res_only
 
     def freeze_2d_weights(self):
@@ -184,7 +221,9 @@ class QueryMatchingDecoder(nn.Module):
             ):
                 gm_res_ = gm_res
 
-            ret = block.forward_query_to_img(
+            ret = _ckpt(
+                self.training,
+                block.forward_query_to_img,
                 q,
                 mem,
                 patch_coord_map,
@@ -193,7 +232,6 @@ class QueryMatchingDecoder(nn.Module):
                 img_query=True,
                 gm_res=gm_res_,
             )
-
             if len(ret) == 3:
                 q, hidden_state, gm_tgt = ret
                 gm_out.append(gm_tgt[..., :2])
@@ -247,7 +285,9 @@ class QueryMatchingDecoder(nn.Module):
             ):
                 gm_res_ = gm_res
 
-            ret = block.forward_query_to_pcd(
+            ret = _ckpt(
+                self.training,
+                block.forward_query_to_pcd,
                 q,
                 mem,
                 tgt_point.coord,
@@ -278,6 +318,11 @@ class QueryMatchingDecoder(nn.Module):
         target_pos=None,
         **kwargs,
     ):
+        """Decode 3D point queries against image memory; every readout is per query, so
+        the frustum head sees the same inputs whichever query set a pass carries.
+
+        Returns a 7-tuple: ``(corr, info, frustum_out, q, src_desc, tgt_desc, gm_out)``.
+        """
         assert (
             query_pos.shape[-1] == 3
         ), f"Invalid queries dim. Expected 3 but received {query_pos.shape[-1]}"
@@ -301,6 +346,7 @@ class QueryMatchingDecoder(nn.Module):
         )
         gm_res = torch.cat([patch_coord_map, _padding], dim=-1)
         gm_out = []
+        frustum_out = []
 
         for idx, block in enumerate(self.query_decoder_blocks):
             gm_res_ = None
@@ -310,7 +356,9 @@ class QueryMatchingDecoder(nn.Module):
             ):
                 gm_res_ = gm_res
 
-            ret = block.forward_query_to_img(
+            ret = _ckpt(
+                self.training,
+                block.forward_query_to_img,
                 q,
                 mem,
                 patch_coord_map,
@@ -322,13 +370,18 @@ class QueryMatchingDecoder(nn.Module):
             if len(ret) == 3:
                 q, hidden_state, gm_tgt = ret
                 gm_out.append(gm_tgt[..., :2])
+                frustum_out.append(
+                    self.frustum_head(
+                        q, hidden_state, gm_tgt[..., :2], self.corr_embed_2d(hidden_state)
+                    )
+                )
             else:
                 q, hidden_state = ret
 
         corr = self.corr_embed_2d(hidden_state)
         info = self.info_embed(q)
 
-        return corr, info, q, src_desc, tgt_desc, gm_out
+        return corr, info, frustum_out, q, src_desc, tgt_desc, gm_out
 
     def forward_pcd_to_pcd(
         self,
@@ -372,7 +425,9 @@ class QueryMatchingDecoder(nn.Module):
             ):
                 gm_res_ = gm_res
 
-            ret = block.forward_query_to_pcd(
+            ret = _ckpt(
+                self.training,
+                block.forward_query_to_pcd,
                 q,
                 mem,
                 tgt_point.coord,

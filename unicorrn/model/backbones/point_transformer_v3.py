@@ -1,8 +1,14 @@
 import torch.nn as nn
 
-from ...utils.config import configurable
+from ...utils.config import configurable, optional_float
 from ..blocks import PointTransformerV3
+from ..blocks.attention_kernels import ATTN_KERNEL_KEY
+from ..blocks.head_widening import MIN_HEAD_DIM_KEY
 from .build import ENCODER_REGISTRY
+
+
+# Space-filling curves the attention blocks read points along, when a config names none.
+DEFAULT_ORDER = ("z", "z-trans", "hilbert", "hilbert-trans")
 
 
 @ENCODER_REGISTRY.register()
@@ -16,6 +22,7 @@ class PTv3_Encoder(PointTransformerV3):
     def __init__(
         self,
         in_channels=3,
+        feat_channels=3,
         order=("z", "z-trans", "hilbert", "hilbert-trans"),
         stride=(2, 2, 2, 2),
         enc_depths=(2, 2, 2, 6, 2),
@@ -43,6 +50,8 @@ class PTv3_Encoder(PointTransformerV3):
         project_dim=None,
         replace_bn_norm=False,
         pdnorm_conditions=("ScanNet", "S3DIS", "Structured3D"),
+        attn_kernel: str | None = None,
+        min_head_dim: int | None = None,
     ):
         super(PTv3_Encoder, self).__init__(
             in_channels=in_channels,
@@ -72,13 +81,17 @@ class PTv3_Encoder(PointTransformerV3):
             pdnorm_affine=pdnorm_affine,
             pdnorm_conditions=pdnorm_conditions,
             replace_bn_norm=replace_bn_norm,
+            attn_kernel=attn_kernel,
+            min_head_dim=min_head_dim,
         )
 
         self.input_project = nn.Identity()
         self.project = nn.Identity()
 
-        if in_channels > 3:
-            self.input_project = nn.Linear(3, in_channels, bias=False)
+        # feat_channels is the dimension of pcd["feat"] (e.g. 3 for xyz, 4 for
+        # xyz+intensity); the stem consumes in_channels
+        if in_channels != feat_channels:
+            self.input_project = nn.Linear(feat_channels, in_channels, bias=False)
 
         if project_dim and project_dim != -1:
             self.project = nn.Linear(enc_channels[-1], project_dim, bias=False)
@@ -87,6 +100,7 @@ class PTv3_Encoder(PointTransformerV3):
     def from_config(cls, cfg):
         return {
             "in_channels": cfg.IN_CHANNELS,
+            "feat_channels": cfg.get("FEAT_CHANNELS", 3),
             "stride": cfg.STRIDE,
             "enc_depths": cfg.ENC_DEPTHS,
             "enc_channels": cfg.ENC_CHANNELS,
@@ -94,16 +108,19 @@ class PTv3_Encoder(PointTransformerV3):
             "enc_patch_size": cfg.ENC_PATCH_SIZE,
             "mlp_ratio": cfg.MLP_RATIO,
             "qkv_bias": cfg.QKV_BIAS,
-            "qk_scale": cfg.QK_SCALE,
+            "qk_scale": optional_float(cfg.QK_SCALE),
             "attn_drop": cfg.ATTN_DROP,
             "proj_drop": cfg.PROJ_DROP,
             "drop_path": cfg.DROP_PATH,
             "pre_norm": cfg.PRE_NORM,
+            "order": cfg.get("ORDER", DEFAULT_ORDER),
             "shuffle_orders": cfg.SHUFFLE_ORDERS,
             "enable_rpe": cfg.ENABLE_RPE,
             "enable_flash": cfg.ENABLE_FLASH,
             "project_dim": cfg.PROJECT_DIM,
             "replace_bn_norm": cfg.REPLACE_BN_NORM,
+            "attn_kernel": cfg.get(ATTN_KERNEL_KEY, None),
+            "min_head_dim": cfg.get(MIN_HEAD_DIM_KEY, None),
         }
 
     def forward(self, pcd, **kwargs):
@@ -208,11 +225,12 @@ class PTv3_EncoderV2(PointTransformerV3):
             "dec_patch_size": cfg.DEC_PATCH_SIZE,
             "mlp_ratio": cfg.MLP_RATIO,
             "qkv_bias": cfg.QKV_BIAS,
-            "qk_scale": cfg.QK_SCALE,
+            "qk_scale": optional_float(cfg.QK_SCALE),
             "attn_drop": cfg.ATTN_DROP,
             "proj_drop": cfg.PROJ_DROP,
             "drop_path": cfg.DROP_PATH,
             "pre_norm": cfg.PRE_NORM,
+            "order": cfg.get("ORDER", DEFAULT_ORDER),
             "shuffle_orders": cfg.SHUFFLE_ORDERS,
             "enable_rpe": cfg.ENABLE_RPE,
             "enable_flash": cfg.ENABLE_FLASH,
@@ -239,6 +257,7 @@ class PTv3_EncoderV3(PointTransformerV3):
     def __init__(
         self,
         in_channels=3,
+        feat_channels=3,
         order=("z", "z-trans", "hilbert", "hilbert-trans"),
         stride=(2, 2, 2, 2),
         enc_depths=(2, 2, 2, 6, 2),
@@ -304,8 +323,10 @@ class PTv3_EncoderV3(PointTransformerV3):
         self.input_project = nn.Identity()
         self.project = nn.Identity()
 
-        if in_channels > 3:
-            layers = [nn.Linear(3, in_channels, bias=enable_input_bias)]
+        # feat_channels is the dimension of pcd["feat"] (e.g. 3 for xyz, 4 for
+        # xyz+intensity); the stem consumes in_channels
+        if in_channels != feat_channels:
+            layers = [nn.Linear(feat_channels, in_channels, bias=enable_input_bias)]
             if enable_input_relu:
                 layers.append(nn.ReLU())
 
@@ -322,6 +343,7 @@ class PTv3_EncoderV3(PointTransformerV3):
     def from_config(cls, cfg):
         return {
             "in_channels": cfg.IN_CHANNELS,
+            "feat_channels": cfg.get("FEAT_CHANNELS", 3),
             "stride": cfg.STRIDE,
             "enc_depths": cfg.ENC_DEPTHS,
             "enc_channels": cfg.ENC_CHANNELS,
@@ -329,11 +351,12 @@ class PTv3_EncoderV3(PointTransformerV3):
             "enc_patch_size": cfg.ENC_PATCH_SIZE,
             "mlp_ratio": cfg.MLP_RATIO,
             "qkv_bias": cfg.QKV_BIAS,
-            "qk_scale": cfg.QK_SCALE,
+            "qk_scale": optional_float(cfg.QK_SCALE),
             "attn_drop": cfg.ATTN_DROP,
             "proj_drop": cfg.PROJ_DROP,
             "drop_path": cfg.DROP_PATH,
             "pre_norm": cfg.PRE_NORM,
+            "order": cfg.get("ORDER", DEFAULT_ORDER),
             "shuffle_orders": cfg.SHUFFLE_ORDERS,
             "enable_rpe": cfg.ENABLE_RPE,
             "enable_flash": cfg.ENABLE_FLASH,

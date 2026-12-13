@@ -1,3 +1,5 @@
+import copy
+
 import torch
 import torch.nn as nn
 
@@ -5,7 +7,9 @@ from functools import partial
 
 from .build import DECODER_REGISTRY
 from ..blocks.point_transformer_v3 import PointSequential, SerializedUnpooling, Block
-from ...utils.config import configurable
+from ..blocks.attention_kernels import ATTN_KERNEL_KEY
+from ..blocks.head_widening import MIN_HEAD_DIM_KEY
+from ...utils.config import configurable, optional_float
 
 
 @DECODER_REGISTRY.register()
@@ -31,6 +35,8 @@ class PTv3Upsampler3D(nn.Module):
                  enable_flash=False,
                  upcast_attention=False,
                  upcast_softmax=False,
+                 attn_kernel: str | None = None,
+                 min_head_dim: int | None = None,
                  **kwargs):
         super().__init__()
         act_layer = nn.GELU
@@ -79,6 +85,8 @@ class PTv3Upsampler3D(nn.Module):
                         enable_flash=enable_flash,
                         upcast_attention=upcast_attention,
                         upcast_softmax=upcast_softmax,
+                        attn_kernel=attn_kernel,
+                        min_head_dim=min_head_dim,
                     ),
                     name=f"block{i}",
                 )
@@ -96,15 +104,19 @@ class PTv3Upsampler3D(nn.Module):
             'order': cfg.POINT_ORDER,
             'mlp_ratio': cfg.MLP_RATIO,
             'qkv_bias': cfg.QKV_BIAS,
-            'qk_scale': cfg.QK_SCALE,
+            'qk_scale': optional_float(cfg.QK_SCALE),
             'attn_drop': cfg.ATTN_DROP,
             'proj_drop': cfg.PROJ_DROP,
             'drop_path': cfg.DROP_PATH,
             'pre_norm': cfg.PRE_NORM,
-            'enable_rpe': cfg.ENABLE_RPE
+            'enable_rpe': cfg.ENABLE_RPE,
+            'attn_kernel': cfg.get(ATTN_KERNEL_KEY, None),
+            'min_head_dim': cfg.get(MIN_HEAD_DIM_KEY, None),
         }
 
     def forward(self, feat, point, *args, **kwargs):
+        # A copy: checkpointed fusion blocks still hold the encoder's Point.
+        point = copy.copy(point)
         point.feat = feat
         point_f = self.dec(point)
 

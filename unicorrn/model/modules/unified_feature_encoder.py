@@ -1,13 +1,51 @@
+import re
+from collections.abc import Iterable, Sequence
 from functools import partial
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
+
+from ..grad_ckpt import grad_checkpointing_enabled
 
 from ...utils import cartesian_img_coord
 from ...utils.config import configurable
 from ..blocks import MMDecoderBlockBidirectional
+from ..blocks.attention_kernels import ATTN_KERNEL_KEY, XFORMERS
+from ..blocks.head_widening import MIN_HEAD_DIM_KEY
+from ..blocks.point_transformer_v3 import Point
 from ..blocks.utils import freeze_modules
+from ..blocks.view_exchange import CROSS_VIEW_BLOCKS_KEY
 from .build import DECODER_REGISTRY, build_decoder
+
+_EXCHANGE_KEY = re.compile(r"dec_blocks\.(\d+)\.decoder_block\.view_exchange\.")
+# The images' self-attention alternates: within every image in one block, over all the
+# images of its scene in the next.
+_ALTERNATION = 2
+
+
+def cross_view_blocks_in(state: Iterable[str]) -> tuple[int, ...]:
+    """The fusion blocks a saved model holds exchange layers for, in order: the blocks
+    in which its views exchange.
+
+    Args:
+        state: Names of the saved model's tensors.
+    """
+    matches = (_EXCHANGE_KEY.search(name) for name in state)
+    blocks = tuple(sorted({int(match.group(1)) for match in matches if match}))
+    return blocks
+
+
+def _ckpt(training, fn, *args):
+    """Gradient-checkpoint ``fn(*args)`` during training (recompute in backward, save mem).
+
+    Skips when not training, grad is disabled, or no input needs grad (frozen stage),
+    so inference and frozen-encoder training are unaffected.
+    """
+    needs_grad = any(torch.is_tensor(a) and a.requires_grad for a in args)
+    if grad_checkpointing_enabled() and training and torch.is_grad_enabled() and needs_grad:
+        return checkpoint(fn, *args, use_reentrant=False)
+    return fn(*args)
 
 
 @DECODER_REGISTRY.register()
@@ -38,9 +76,15 @@ class UnifiedFeatureEncoder(nn.Module):
         proj_drop=0.0,
         drop_path=0.0,
         pcd_patch_size=1024,
+        attn_kernel: str = XFORMERS,
+        min_head_dim: int | None = None,
+        cross_view_blocks: tuple[int, ...] = (),
         **kwargs
     ):
         super().__init__()
+        # Blocks in which the views of a scene meet: the copies of a point in all of
+        # them, the images where their attention spans the scene.
+        self.cross_view_blocks = tuple(cross_view_blocks)
         self.decoder_embed_img = nn.Sequential(
             nn.Linear(img_enc_embed_dim, dec_embed_dim, bias=True),
             norm_layer(dec_embed_dim) if modal_norm else nn.Identity(),
@@ -70,6 +114,10 @@ class UnifiedFeatureEncoder(nn.Module):
                     norm_mem=norm_mem,
                     order_index=self.order_indices[i],
                     pcd_patch_size=pcd_patch_size,
+                    attn_kernel=attn_kernel,
+                    min_head_dim=min_head_dim,
+                    view_exchange=i in self.cross_view_blocks,
+                    joint_images=i in self.cross_view_blocks and i % _ALTERNATION > 0,
                 )
                 for i in range(dec_depth)
             ]
@@ -110,6 +158,9 @@ class UnifiedFeatureEncoder(nn.Module):
             "proj_drop": cfg.PROJ_DROP,
             "drop_path": cfg.DROP_PATH,
             "pcd_patch_size": cfg.POINT_CLOUD_PATCH_SIZE,
+            "attn_kernel": cfg.get(ATTN_KERNEL_KEY, XFORMERS),
+            "min_head_dim": cfg.get(MIN_HEAD_DIM_KEY, None),
+            "cross_view_blocks": tuple(cfg.get(CROSS_VIEW_BLOCKS_KEY, ())),
         }
 
     def forward_img_to_img(self, src_feat, tgt_feat, img_H, img_W):
@@ -134,8 +185,9 @@ class UnifiedFeatureEncoder(nn.Module):
             .view(_b, -1, 2)
         )
         for block in self.dec_blocks:
-            src_feat_dec, tgt_feat_dec = block.forward_img_to_img(
-                src_feat_dec, tgt_feat_dec, patch_coord_map, patch_coord_map
+            src_feat_dec, tgt_feat_dec = _ckpt(
+                self.training, block.forward_img_to_img,
+                src_feat_dec, tgt_feat_dec, patch_coord_map, patch_coord_map,
             )
         src_feat_dec = self.dec_norm(src_feat_dec)
         tgt_feat_dec = self.dec_norm(tgt_feat_dec)
@@ -166,7 +218,10 @@ class UnifiedFeatureEncoder(nn.Module):
             upscale_patch_coord_map,
         )
 
-    def forward_img_to_pcd(self, src_feat, tgt_point, img_H, img_W):
+    def forward_img_to_pcd(self, src_feat, tgt_point, img_H, img_W, scenes=None):
+        """Fuse a batch of images, each with its cloud, and upsample both; ``scenes``
+        counts the images of each scene where those of a scene hold copies of one cloud,
+        ``None`` where no scene has several."""
         _b = src_feat.shape[0]
 
         src_feat_dec = self.decoder_embed_img(src_feat)
@@ -188,8 +243,9 @@ class UnifiedFeatureEncoder(nn.Module):
             .view(_b, -1, 2)
         )
         for block in self.dec_blocks:
-            src_feat_dec, tgt_feat_dec = block.forward_img_to_pcd(
-                src_feat_dec, tgt_feat_dec, patch_coord_map, tgt_point
+            src_feat_dec, tgt_feat_dec = _ckpt(
+                self.training, block.forward_img_to_pcd,
+                src_feat_dec, tgt_feat_dec, patch_coord_map, tgt_point, scenes,
             )
         src_feat_dec = self.dec_norm(src_feat_dec)
         tgt_feat_dec = self.dec_norm(tgt_feat_dec)
@@ -220,7 +276,50 @@ class UnifiedFeatureEncoder(nn.Module):
             upscale_patch_coord_map,
         )
 
-    def forward_pcd_to_img(self, src_point, tgt_feat, img_H, img_W):
+    def forward_pcd_to_img(
+        self,
+        src_point: Point,
+        tgt_feat: torch.Tensor,
+        img_H: int,
+        img_W: int,
+        scenes: Sequence[int] | None = None,
+    ) -> tuple[Point, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fuse a batch of clouds, each with its image, and upsample both.
+
+        Args:
+            src_point: Encoded clouds.
+            tgt_feat: Encoded images.
+            img_H: Height of the images in pixels.
+            img_W: Width of the images in pixels.
+            scenes: Images of each scene where those of a scene hold copies of one
+                cloud; ``None`` where no scene has several.
+        """
+        src_feat_dec, tgt_feat_dec = self.fuse_pcd_to_img(
+            src_point, tgt_feat, img_H, img_W, scenes
+        )
+        return self.upsample_pcd_to_img(
+            src_point, src_feat_dec, tgt_feat, tgt_feat_dec, img_H, img_W
+        )
+
+    def fuse_pcd_to_img(
+        self,
+        src_point: Point,
+        tgt_feat: torch.Tensor,
+        img_H: int,
+        img_W: int,
+        scenes: Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused tokens of a batch of clouds and of their images, at the encoders'
+        resolution.
+
+        Args:
+            src_point: Encoded clouds.
+            tgt_feat: Encoded images.
+            img_H: Height of the images in pixels.
+            img_W: Width of the images in pixels.
+            scenes: Images of each scene where those of a scene hold copies of one
+                cloud; ``None`` where no scene has several.
+        """
         _b = tgt_feat.shape[0]
 
         src_feat_dec = self.decoder_embed_pcd(src_point.feat)
@@ -242,11 +341,37 @@ class UnifiedFeatureEncoder(nn.Module):
             .view(_b, -1, 2)
         )
         for block in self.dec_blocks:
-            src_feat_dec, tgt_feat_dec = block.forward_pcd_to_img(
-                src_feat_dec, tgt_feat_dec, src_point, patch_coord_map
+            src_feat_dec, tgt_feat_dec = _ckpt(
+                self.training, block.forward_pcd_to_img,
+                src_feat_dec, tgt_feat_dec, src_point, patch_coord_map, scenes,
             )
-        src_feat_dec = self.dec_norm(src_feat_dec)
-        tgt_feat_dec = self.dec_norm(tgt_feat_dec)
+        return self.dec_norm(src_feat_dec), self.dec_norm(tgt_feat_dec)
+
+    def upsample_pcd_to_img(
+        self,
+        src_point: Point,
+        src_feat_dec: torch.Tensor,
+        tgt_feat: torch.Tensor,
+        tgt_feat_dec: torch.Tensor,
+        img_H: int,
+        img_W: int,
+    ) -> tuple[Point, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The fused tokens of clouds and images lifted to the points and to the fine
+        image grid, with that grid's shape and patch positions.
+
+        Args:
+            src_point: Encoded clouds.
+            src_feat_dec: Fused tokens of the clouds.
+            tgt_feat: Encoded images.
+            tgt_feat_dec: Fused tokens of the images.
+            img_H: Height of the images in pixels.
+            img_W: Width of the images in pixels.
+        """
+        _b = tgt_feat.shape[0]
+        tgt_patch_shape = (
+            torch.tensor([img_W, img_H], device=tgt_feat.device)
+            // self.bbone_patch_size
+        )
 
         src_upscale_point = self.pcd_upsampler(src_feat_dec, src_point)
         tgt_upscale_dict = self.img_upsampler(tgt_feat, tgt_feat_dec, tgt_patch_shape)
@@ -279,8 +404,9 @@ class UnifiedFeatureEncoder(nn.Module):
         tgt_feat_dec = self.decoder_embed_pcd(tgt_point.feat)
 
         for block in self.dec_blocks:
-            src_feat_dec, tgt_feat_dec = block.forward_pcd_to_pcd(
-                src_feat_dec, tgt_feat_dec, src_point, tgt_point
+            src_feat_dec, tgt_feat_dec = _ckpt(
+                self.training, block.forward_pcd_to_pcd,
+                src_feat_dec, tgt_feat_dec, src_point, tgt_point,
             )
         src_feat_dec = self.dec_norm(src_feat_dec)
         tgt_feat_dec = self.dec_norm(tgt_feat_dec)
