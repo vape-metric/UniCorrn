@@ -3,10 +3,10 @@
 Structurally identical to :class:`QueryMatchingDecoder` -- same parameters, same frustum
 head, same forward -- differing only in the attention kernel their blocks use. The
 non-FA blocks concatenate the value streams into one xformers memory-efficient call; the
-FA blocks issue separate ``gaussian_flash_attn`` calls, which run in bfloat16 and cannot
-exceed a head dim of 256 after the Gaussian kernel's +8 padding. ``NUM_HEADS`` must
-therefore be at least 2 at ``DEC_EMBED_DIM`` 512. The FA4 decoder keeps that head split
-and runs the same attention through FlashAttention-4, the value streams merged again.
+FA blocks attend to the appearance and the raw position in the same flash call and encode
+the attended position afterwards. The call runs in bfloat16 and bounds the width of a head,
+the position's columns included, so the projection is split among several heads. The FA4
+decoder keeps that head split and runs the same attention through FlashAttention-4.
 
 Inheriting rather than copying is what keeps the three in step: a change to the frustum
 head or to a forward pass reaches all of them.

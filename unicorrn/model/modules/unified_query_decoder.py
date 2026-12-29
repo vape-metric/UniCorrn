@@ -1,9 +1,9 @@
 """DETR-style query matching decoder with dual appearance+positional streams.
 
 The decoder iterates point/image queries against fixed image memory using
-Gaussian attention (L2-distance kernel via xformers). Three value streams
-share one attention matrix: appearance features, positional embeddings, and
-raw coordinate residuals for deep supervision. The frustum fork adds a
+Gaussian attention (L2-distance kernel). The appearance features, the positional
+embeddings and the raw coordinate residuals for deep supervision share one
+attention matrix. The frustum fork adds a
 per-layer ``FrustumHead`` on the pcd→img path.
 """
 
@@ -203,34 +203,23 @@ class QueryMatchingDecoder(nn.Module):
             else None
         )
 
-        mem_pos_embed = self.learnable_pos_encoder_2d(patch_coord_map)
         q = src_desc.clone()
         hidden_state = None
 
-        _padding = torch.zeros(
-            *patch_coord_map.shape[:-1], 2, device=patch_coord_map.device
-        )
-        gm_res = torch.cat([patch_coord_map, _padding], dim=-1)
         gm_out = []
 
         for idx, block in enumerate(self.query_decoder_blocks):
-            gm_res_ = None
-            if (
-                not self.last_layer_res_only
-                or idx == len(self.query_decoder_blocks) - 1
-            ):
-                gm_res_ = gm_res
-
+            locate = not self.last_layer_res_only or idx == len(self.query_decoder_blocks) - 1
             ret = _ckpt(
                 self.training,
                 block.forward_query_to_img,
                 q,
                 mem,
                 patch_coord_map,
-                mem_pos_embed,
+                self.learnable_pos_encoder_2d,
                 hidden_state,
                 img_query=True,
-                gm_res=gm_res_,
+                locate=locate,
             )
             if len(ret) == 3:
                 q, hidden_state, gm_tgt = ret
@@ -267,24 +256,13 @@ class QueryMatchingDecoder(nn.Module):
             else None
         )
 
-        mem_pos_embed = self.learnable_pos_encoder_3d(tgt_point.coord)
         q = src_desc.clone()
         hidden_state = None
 
-        _padding = torch.zeros(
-            *tgt_point.coord.shape[:-1], 1, device=tgt_point.coord.device
-        )
-        gm_res = torch.cat([tgt_point.coord, _padding], dim=-1)
         gm_out = []
 
         for idx, block in enumerate(self.query_decoder_blocks):
-            gm_res_ = None
-            if (
-                not self.last_layer_res_only
-                or idx == len(self.query_decoder_blocks) - 1
-            ):
-                gm_res_ = gm_res
-
+            locate = not self.last_layer_res_only or idx == len(self.query_decoder_blocks) - 1
             ret = _ckpt(
                 self.training,
                 block.forward_query_to_pcd,
@@ -292,10 +270,10 @@ class QueryMatchingDecoder(nn.Module):
                 mem,
                 tgt_point.coord,
                 tgt_point.offset,
-                mem_pos_embed,
+                self.learnable_pos_encoder_3d,
                 hidden_state,
                 img_query=True,
-                gm_res=gm_res_,
+                locate=locate,
             )
             if len(ret) == 3:
                 q, hidden_state, gm_tgt = ret
@@ -337,35 +315,24 @@ class QueryMatchingDecoder(nn.Module):
             else None
         )
 
-        mem_pos_embed = self.learnable_pos_encoder_2d(patch_coord_map)
         q = src_desc.clone()
         hidden_state = None
 
-        _padding = torch.zeros(
-            *patch_coord_map.shape[:-1], 2, device=patch_coord_map.device
-        )
-        gm_res = torch.cat([patch_coord_map, _padding], dim=-1)
         gm_out = []
         frustum_out = []
 
         for idx, block in enumerate(self.query_decoder_blocks):
-            gm_res_ = None
-            if (
-                not self.last_layer_res_only
-                or idx == len(self.query_decoder_blocks) - 1
-            ):
-                gm_res_ = gm_res
-
+            locate = not self.last_layer_res_only or idx == len(self.query_decoder_blocks) - 1
             ret = _ckpt(
                 self.training,
                 block.forward_query_to_img,
                 q,
                 mem,
                 patch_coord_map,
-                mem_pos_embed,
+                self.learnable_pos_encoder_2d,
                 hidden_state,
                 img_query=False,
-                gm_res=gm_res_,
+                locate=locate,
             )
             if len(ret) == 3:
                 q, hidden_state, gm_tgt = ret
@@ -407,24 +374,13 @@ class QueryMatchingDecoder(nn.Module):
             else None
         )
 
-        mem_pos_embed = self.learnable_pos_encoder_3d(tgt_point.coord)
         q = src_desc.clone()
         hidden_state = None
 
-        _padding = torch.zeros(
-            *tgt_point.coord.shape[:-1], 1, device=tgt_point.coord.device
-        )
-        gm_res = torch.cat([tgt_point.coord, _padding], dim=-1)
         gm_out = []
 
         for idx, block in enumerate(self.query_decoder_blocks):
-            gm_res_ = None
-            if (
-                not self.last_layer_res_only
-                or idx == len(self.query_decoder_blocks) - 1
-            ):
-                gm_res_ = gm_res
-
+            locate = not self.last_layer_res_only or idx == len(self.query_decoder_blocks) - 1
             ret = _ckpt(
                 self.training,
                 block.forward_query_to_pcd,
@@ -432,10 +388,10 @@ class QueryMatchingDecoder(nn.Module):
                 mem,
                 tgt_point.coord,
                 tgt_point.offset,
-                mem_pos_embed,
+                self.learnable_pos_encoder_3d,
                 hidden_state,
                 img_query=False,
-                gm_res=gm_res_,
+                locate=locate,
             )
             if len(ret) == 3:
                 q, hidden_state, gm_tgt = ret

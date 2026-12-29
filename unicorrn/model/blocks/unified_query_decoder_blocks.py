@@ -1,9 +1,11 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..embedder import RoPE2D_Continuous, RoPE3D
 from .blocks import DropPath, Mlp
 from .kernel_attention import (
+    COORDINATE_CHANNELS,
     _recover_concat_multi_head,
     _split_and_concat_multi_head,
     gaussian_memory_efficient_attn,
@@ -248,11 +250,12 @@ class DualStreamQueryDecoderBlock(nn.Module):
         )
 
     def forward_query_to_img(
-        self, tgt, mem, kpos, res, hidden_state, img_query, gm_res=None
+        self, tgt, mem, kpos, encoder, hidden_state, img_query, locate=False
     ):
         tgt = self.norm_tgt(tgt)
         mem = self.norm_mem(mem)
-        # res = self.norm_res(res)
+        res = encoder(kpos)
+        gm_res = F.pad(kpos, (0, COORDINATE_CHANNELS - kpos.shape[-1])) if locate else None
 
         if hidden_state is not None:
             if img_query:
@@ -296,11 +299,12 @@ class DualStreamQueryDecoderBlock(nn.Module):
         return tgt, hidden_state
 
     def forward_query_to_pcd(
-        self, tgt, mem, kpos, mem_offsets, res, hidden_state, img_query, gm_res=None
+        self, tgt, mem, kpos, mem_offsets, encoder, hidden_state, img_query, locate=False
     ):
         tgt = self.norm_tgt(tgt)
         mem = self.norm_mem(mem)
-        # res = self.norm_res(res)
+        res = encoder(kpos)
+        gm_res = F.pad(kpos, (0, COORDINATE_CHANNELS - kpos.shape[-1])) if locate else None
 
         mem_batch, kpos_batch = offset2batch(mem, kpos, mem_offsets)
         res_batch = offset2batch(res, kpos, mem_offsets)[0]

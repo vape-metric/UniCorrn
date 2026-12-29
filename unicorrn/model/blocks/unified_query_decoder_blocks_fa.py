@@ -1,33 +1,33 @@
+from collections.abc import Sequence
+
 import torch
 import torch.nn as nn
 from torch import Tensor
 
-from ..embedder import RoPE2D_Continuous, RoPE3D
+from ..embedder import InvertibleLinearPositionEmbedding, RoPE2D_Continuous, RoPE3D
 from .blocks import DropPath, Mlp
-from . import fa4
-from .kernel_attention import gaussian_fa4_attn, gaussian_flash_attn
+from . import fa2, fa4
+from .kernel_attention import COORDINATE_CHANNELS, gaussian_located_attn
 from .utils import freeze_modules, offset2batch
 
 
-def _merge_heads(attn_out, batch, length, channels):
-    """Fold ``gaussian_flash_attn``'s (B, H, N, C) output back to (B, N, H*C).
-
-    The kernel returns heads before sequence, unlike the xformers path; reshaping without
-    the transpose interleaves the two and is only harmless at a single head.
-    """
-    return attn_out.transpose(1, 2).reshape(batch, length, channels)
-
-
 class DualStreamCrossAttentionFA(nn.Module):
+    """Gaussian cross attention with an appearance stream and a positional one, which carries
+    the encoding of the position every head attends to."""
+
     def __init__(
         self, dim, res_dim, num_heads=8, qkv_bias=True, attn_drop=0.0, proj_drop=0.0
     ):
         super().__init__()
+        if attn_drop:
+            raise ValueError(
+                f"{type(self).__name__}: a dropped weight would move the attended position, "
+                f"got attention dropout {attn_drop}"
+            )
         self.num_heads = num_heads
 
         self.projq = nn.Linear(dim, dim, bias=qkv_bias)
         self.projk = nn.Linear(dim, dim, bias=qkv_bias)
-        self.attn_drop = attn_drop
         self.proj_res = nn.Linear(res_dim, res_dim)
         self.proj_drop = nn.Dropout(proj_drop)
 
@@ -37,159 +37,156 @@ class DualStreamCrossAttentionFA(nn.Module):
         self.projv = nn.Linear(dim, dim, bias=qkv_bias)
         self.proj = nn.Linear(dim, dim)
 
-    def attend(self, q: Tensor, k: Tensor, values: list[Tensor]) -> list[Tensor]:
-        """Gaussian attention of every value stream, heads merged into the channels.
+    def attend(self, q: Tensor, k: Tensor, v: Tensor, kpos: Tensor) -> tuple[Tensor, Tensor]:
+        """The Gaussian attention over the values and the position every head attends to.
 
         Args:
-            q: Queries ``(B, Nq, H, C)``.
-            k: Keys ``(B, Nk, H, C)``.
-            values: Streams ``(B, Nk, H, Ci)`` sharing the attention matrix.
-
-        Returns:
-            One ``(B, Nq, H * Ci)`` tensor per stream.
+            q: Queries ``(B, N, H, C)``.
+            k: Keys ``(B, M, H, C)``.
+            v: Values ``(B, M, H, C)``.
+            kpos: Positions of the keys ``(B, M, axes)``.
         """
-        return [
-            _merge_heads(
-                gaussian_flash_attn(q, k, v, dropout_p=self.attn_drop),
-                q.shape[0],
-                q.shape[1],
-                v.shape[2] * v.shape[3],
-            )
-            for v in values
-        ]
+        return gaussian_located_attn(q, k, v, kpos, fa2.half_attention)
 
     def forward_query_to_img(
         self,
-        query,
-        key,
-        value,
-        res,
-        qpos,
-        kpos,
-        img_query,
-        appearance_only=False,
-        gm_res=None,
-    ):
-        B, Nq, C = query.shape
-        Nk = key.shape[1]
-        assert value.shape[:-1] == res.shape[:-1]
-        Nv = value.shape[1]
-        Cres = res.shape[-1]
-        H = self.num_heads
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        qpos: Tensor | None,
+        kpos: Tensor,
+        encoder: InvertibleLinearPositionEmbedding,
+        img_query: bool,
+        appearance_only: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Attend from the queries to the tokens of a batch of images.
 
-        q = (
-            self.projq(query)
-            .reshape(B, Nq, self.num_heads, C // self.num_heads)
-            .permute(0, 2, 1, 3)
+        Args:
+            query: Queries ``(B, N, C)``.
+            key: Tokens the keys are projected from ``(B, M, C)``.
+            value: Tokens the values are projected from ``(B, M, C)``.
+            qpos: Position every query stands at; unused when attending by appearance alone.
+            kpos: Positions of the tokens in their images ``(B, M, axes)``.
+            encoder: Encoder of the tokens' positions.
+            img_query: Whether the queries stand in an image, not in a cloud.
+            appearance_only: Attend without rotating queries and keys by their positions.
+
+        Returns:
+            The appearance stream, the positional stream and the attended position.
+        """
+        attended, positions = self._locate(
+            query, key, value, qpos, kpos, self.rope2d, img_query, appearance_only
         )
-        k = (
-            self.projk(key)
-            .reshape(B, Nk, self.num_heads, C // self.num_heads)
-            .permute(0, 2, 1, 3)
-        )
-        res = res.reshape(B, Nv, self.num_heads, Cres // self.num_heads)
-
-        if not appearance_only:
-            if img_query:
-                q = self.rope2d(q, qpos)
-            else:
-                q = self.rope3d(q, qpos)
-            k = self.rope2d(k, kpos)
-
-        # (batch_size, seqlen, nheads, headdim)
-        q = q.permute(0, 2, 1, 3)
-        k = k.permute(0, 2, 1, 3)
-        v = self.projv(value).reshape(B, Nv, H, C // H)
-        # Attention Stream 1 : appearance features
-        # Attention Stream 2 : position features
-        # (Optional) Attention Stream 3 : GM raw coordinates
-        values = [v, res]
-        if gm_res is not None:
-            values.append(gm_res.reshape(B, Nv, H, 4 // H))
-        attn_out = self.attend(q, k, values)
-        x = self.proj(attn_out[0])
-        x = self.proj_drop(x)
-        res_out = self.proj_res(attn_out[1])
-        res_out = self.proj_drop(res_out)
-        if gm_res is not None:
-            return x, res_out, attn_out[2]
-        return x, res_out
+        return self._read(attended, positions, encoder)
 
     def forward_query_to_pcd(
         self,
-        query,
-        key_batch,
-        value_batch,
-        res_batch,
-        qpos,
-        kpos_batch,
-        img_query,
-        appearance_only=False,
-        gm_res_batch=None,
-    ):
-        B, _, C = query.shape
-        Cres = res_batch[0].shape[-1]
+        query: Tensor,
+        key_batch: Sequence[Tensor],
+        value_batch: Sequence[Tensor],
+        qpos: Tensor | None,
+        kpos_batch: Sequence[Tensor],
+        encoder: InvertibleLinearPositionEmbedding,
+        img_query: bool,
+        appearance_only: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Attend from the queries of every batch element to the points of its cloud.
 
-        tgt_ = []
-        res_ = []
-        gm_res_ = []
-        for idx in range(B):
-            q = query[idx][None]
-            k = key_batch[idx]
-            v = value_batch[idx]
-            res = res_batch[idx]
-            kpos = kpos_batch[idx]
+        Args:
+            query: Queries ``(B, N, C)``.
+            key_batch: Tokens of every cloud the keys are projected from, ``(M, C)`` each.
+            value_batch: Tokens of every cloud the values are projected from, ``(M, C)`` each.
+            qpos: Position every query stands at; unused when attending by appearance alone.
+            kpos_batch: Positions of every cloud's points, ``(M, axes)`` each.
+            encoder: Encoder of the points' positions.
+            img_query: Whether the queries stand in an image, not in a cloud.
+            appearance_only: Attend without rotating queries and keys by their positions.
 
-            q = (
-                self.projq(q)
-                .reshape(1, -1, self.num_heads, C // self.num_heads)
-                .permute(0, 2, 1, 3)
+        Returns:
+            The appearance stream, the positional stream and the attended position.
+        """
+        clouds = []
+        for idx, (key, value, kpos) in enumerate(zip(key_batch, value_batch, kpos_batch)):
+            query_position = None if appearance_only else qpos[idx][None]
+            located = self._locate(
+                query[idx][None],
+                key[None],
+                value[None],
+                query_position,
+                kpos[None],
+                self.rope3d,
+                img_query,
+                appearance_only,
             )
-            k = (
-                self.projk(k)
-                .reshape(1, -1, self.num_heads, C // self.num_heads)
-                .permute(0, 2, 1, 3)
-            )
-            res = res.reshape(1, -1, self.num_heads, Cres // self.num_heads)
+            clouds.append(located)
+        attended, positions = (torch.cat(each) for each in zip(*clouds))
+        return self._read(attended, positions, encoder)
 
-            if not appearance_only:
-                if img_query:
-                    q = self.rope2d(q, qpos[idx][None])
-                else:
-                    q = self.rope3d(q, qpos[idx][None])
-                k = self.rope3d(k, kpos[None])
-            q = q.permute(0, 2, 1, 3)
-            k = k.permute(0, 2, 1, 3)
+    def _locate(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        qpos: Tensor | None,
+        kpos: Tensor,
+        rotate_keys: nn.Module,
+        img_query: bool,
+        appearance_only: bool,
+    ) -> tuple[Tensor, Tensor]:
+        """The attended values and the position every head attends to in one memory.
 
-            v = self.projv(v).reshape(1, -1, self.num_heads, C // self.num_heads)
-            values = [v, res]
-            if gm_res_batch is not None:
-                values.append(
-                    gm_res_batch[idx].reshape(1, -1, self.num_heads, 4 // self.num_heads)
-                )
-            attn_out = self.attend(q, k, values)
-            tgt_.append(attn_out[0])
-            res_.append(attn_out[1])
-            if gm_res_batch is not None:
-                gm_res_.append(attn_out[2])
+        Args:
+            query: Queries ``(B, N, C)``.
+            key: Tokens the keys are projected from ``(B, M, C)``.
+            value: Tokens the values are projected from ``(B, M, C)``.
+            qpos: Position every query stands at; unused when attending by appearance alone.
+            kpos: Positions of the memory's tokens ``(B, M, axes)``.
+            rotate_keys: Rotary embedding of the memory's positions.
+            img_query: Whether the queries stand in an image, not in a cloud.
+            appearance_only: Attend without rotating queries and keys by their positions.
+        """
+        q, k = self._heads(self.projq, query), self._heads(self.projk, key)
+        if not appearance_only:
+            rotate_queries = self.rope2d if img_query else self.rope3d
+            q, k = rotate_queries(q, qpos), rotate_keys(k, kpos)
+        v = self._heads(self.projv, value)
+        # (batch_size, seqlen, nheads, headdim)
+        q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+        return self.attend(q, k, v, kpos)
 
-        tgt = torch.cat(tgt_, dim=0)
-        tgt = self.proj(tgt)
-        tgt = self.proj_drop(tgt)
-        res = torch.cat(res_, dim=0)
-        res = self.proj_res(res)
-        res = self.proj_drop(res)
+    def _heads(self, projection: nn.Linear, tokens: Tensor) -> Tensor:
+        """Projected tokens with the heads first, ``(B, H, N, C / H)``.
 
-        if gm_res_batch is not None:
-            gm_res = torch.cat(gm_res_)
-            return tgt, res, gm_res
+        Args:
+            projection: The layer that projects the tokens.
+            tokens: Tokens ``(B, N, C)``.
+        """
+        heads = projection(tokens).unflatten(-1, (self.num_heads, -1)).transpose(1, 2)
+        return heads
 
-        return tgt, res
+    def _read(
+        self, attended: Tensor, positions: Tensor, encoder: InvertibleLinearPositionEmbedding
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """The appearance stream, the positional stream and the attended position every
+        query reports.
+
+        Args:
+            attended: Attended values ``(B, N, H, C / H)``.
+            positions: Position every head attends to ``(B, N, H, axes)``.
+            encoder: Encoder of the memory's positions.
+        """
+        x = self.proj_drop(self.proj(attended.flatten(2)))
+        res_out = self.proj_drop(self.proj_res(encoder.encode_attended(positions)))
+        # A coordinate is one head's: the channels a position is padded to are split among them.
+        axes = range(positions.shape[-1])
+        heads = [axis * self.num_heads // COORDINATE_CHANNELS for axis in axes]
+        located = torch.stack([positions[:, :, heads[axis], axis] for axis in axes], dim=-1)
+        return x, res_out, located
 
 
 class DualStreamCrossAttentionFA4(DualStreamCrossAttentionFA):
-    """``DualStreamCrossAttentionFA`` through FlashAttention-4, the value streams merged
-    into as few calls as fit; same parameters, same attention."""
+    """``DualStreamCrossAttentionFA`` through FlashAttention-4; same parameters, same
+    attention."""
 
     def __init__(
         self,
@@ -204,9 +201,16 @@ class DualStreamCrossAttentionFA4(DualStreamCrossAttentionFA):
         fa4.configure(type(self).__name__, attn_drop)
         super().__init__(dim, res_dim, num_heads, qkv_bias, attn_drop, proj_drop)
 
-    def attend(self, q: Tensor, k: Tensor, values: list[Tensor]) -> list[Tensor]:
-        """All streams through FlashAttention-4 at once; see :func:`gaussian_fa4_attn`."""
-        return gaussian_fa4_attn(q, k, values)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor, kpos: Tensor) -> tuple[Tensor, Tensor]:
+        """The same attention and attended positions, through FlashAttention-4.
+
+        Args:
+            q: Queries ``(B, N, H, C)``.
+            k: Keys ``(B, M, H, C)``.
+            v: Values ``(B, M, H, C)``.
+            kpos: Positions of the keys ``(B, M, axes)``.
+        """
+        return gaussian_located_attn(q, k, v, kpos, fa4.half_attention)
 
 
 class DualStreamQueryDecoderBlockFA(nn.Module):
@@ -285,11 +289,10 @@ class DualStreamQueryDecoderBlockFA(nn.Module):
         )
 
     def forward_query_to_img(
-        self, tgt, mem, kpos, res, hidden_state, img_query, gm_res=None
+        self, tgt, mem, kpos, encoder, hidden_state, img_query, locate=False
     ):
         tgt = self.norm_tgt(tgt)
         mem = self.norm_mem(mem)
-        # res = self.norm_res(res)
 
         if not self.init:
             if img_query:
@@ -298,21 +301,16 @@ class DualStreamQueryDecoderBlockFA(nn.Module):
                 qpos = self.pos_decoder3d(hidden_state)[..., :3]
         else:
             qpos = None
-        ret = self.cross_attn.forward_query_to_img(
+        tgt2, hidden_tgt, gm_tgt = self.cross_attn.forward_query_to_img(
             query=tgt,
             key=mem,
             value=mem,
-            res=res,
             qpos=qpos,
             kpos=kpos,
+            encoder=encoder,
             img_query=img_query,
             appearance_only=self.init,
-            gm_res=gm_res,
         )
-        if gm_res is not None:
-            tgt2, hidden_tgt, gm_tgt = ret
-        else:
-            tgt2, hidden_tgt = ret
 
         # Update
         if not self.init:
@@ -328,22 +326,17 @@ class DualStreamQueryDecoderBlockFA(nn.Module):
         tgt = self.norm_tgt_ca(tgt)
         tgt = tgt + self.drop_path(self.mlp_tgt(tgt))
 
-        if gm_res is not None:
+        if locate:
             return tgt, hidden_state, gm_tgt
         return tgt, hidden_state
 
     def forward_query_to_pcd(
-        self, tgt, mem, kpos, mem_offsets, res, hidden_state, img_query, gm_res=None
+        self, tgt, mem, kpos, mem_offsets, encoder, hidden_state, img_query, locate=False
     ):
         tgt = self.norm_tgt(tgt)
         mem = self.norm_mem(mem)
-        # res = self.norm_res(res)
 
         mem_batch, kpos_batch = offset2batch(mem, kpos, mem_offsets)
-        res_batch = offset2batch(res, kpos, mem_offsets)[0]
-        gm_res_batch = (
-            offset2batch(gm_res, kpos, mem_offsets)[0] if gm_res is not None else None
-        )
 
         # Cross attention
         if not self.init:
@@ -353,21 +346,16 @@ class DualStreamQueryDecoderBlockFA(nn.Module):
                 qpos = self.pos_decoder3d(hidden_state)[..., :3]
         else:
             qpos = None
-        ret = self.cross_attn.forward_query_to_pcd(
+        tgt2, hidden_tgt, gm_tgt = self.cross_attn.forward_query_to_pcd(
             query=tgt,
             key_batch=mem_batch,
             value_batch=mem_batch,
-            res_batch=res_batch,
             qpos=qpos,
             kpos_batch=kpos_batch,
+            encoder=encoder,
             img_query=img_query,
             appearance_only=self.init,
-            gm_res_batch=gm_res_batch,
         )
-        if gm_res is not None:
-            tgt2, hidden_tgt, gm_tgt = ret
-        else:
-            tgt2, hidden_tgt = ret
 
         # Update
         if not self.init:
@@ -383,7 +371,7 @@ class DualStreamQueryDecoderBlockFA(nn.Module):
         tgt = self.norm_tgt_ca(tgt)
         tgt = tgt + self.drop_path(self.mlp_tgt(tgt))
 
-        if gm_res is not None:
+        if locate:
             return tgt, hidden_state, gm_tgt
         return tgt, hidden_state
 

@@ -305,7 +305,25 @@ class InvertibleLinearPositionEmbedding(nn.Module):
         self.position_encoder = nn.Linear(input_dim, feat_dim)
 
     def forward(self, pos):
-        return self.position_encoder(pos)
+        # bf16 would move the positions, so the encode stays fp32 under autocast.
+        with torch.autocast(device_type=pos.device.type, enabled=False):
+            return self.position_encoder(pos.float())
+
+    def encode_attended(self, positions: torch.Tensor) -> torch.Tensor:
+        """What every head reads of the encoding ``W c + b`` when it attends to a position:
+        the weights sum to one, so ``sum_k A_k (W c_k + b) = W sum_k A_k c_k + b``, a head
+        at a time over its share of the channels.
+
+        Args:
+            positions: Position every head attends to ``(B, N, H, axes)``.
+
+        Returns:
+            The encoding every query reads ``(B, N, C)``, ``C`` the channels of the encoding.
+        """
+        weight = self.position_encoder.weight.unflatten(0, (positions.shape[-2], -1))
+        attended = (positions[..., None, :] * weight).sum(-1).flatten(-2)
+        encoded = attended + self.position_encoder.bias
+        return encoded
 
     def decode(self, feat):
         # pinverse has no low-precision kernel; the decode stays fp32 under autocast.

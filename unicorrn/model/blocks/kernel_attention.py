@@ -1,46 +1,18 @@
+from collections.abc import Callable
+
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.attention import SDPBackend
 from torch import Tensor
 from xformers.ops import memory_efficient_attention
 
-from . import fa4
-
-
-@nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION)
-def flash_attention(q, k, v, **kwargs):
-    return F.scaled_dot_product_attention(
-        q.bfloat16(), k.bfloat16(), v.bfloat16(), **kwargs
-    ).float()
-
-
-"""
-Testing function, do not use
-"""
-
-
-def gaussian_attn(q, k, v, detach=False):
-    """
-    B, num_seq, H, C_
-    """
-    # B, num_seq, H, C_ -> B, H, num_seq, C_
-    q = q.transpose(1, 2)
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
-    # B, H, num_q, num_k
-    c2 = torch.sum((q.unsqueeze(3) - k.unsqueeze(2)) ** 2, dim=-1)
-
-    # attn = torch.exp(-c2 / eps)
-    attn = -c2 / q.shape[-1]
-    # print(q @ k.transpose(-2, -1))
-    # print(attn)
-    attn = F.softmax(attn, dim=-1)
-    output = attn @ v
-    if detach:
-        return output.transpose(1, 2).contiguous(), attn.clone().detach()
-    else:
-        return output.transpose(1, 2).contiguous(), attn
+# Channels an attended position is padded to and split among the heads, so that its place
+# among them decides the head a coordinate is read from.
+COORDINATE_CHANNELS = 4
+# What the positions of tokens span, by their number of axes: normalised image coordinates
+# and points of the unit sphere.
+_SPANS = {2: (0.0, 1.0), 3: (-1.0, 1.0)}
+# Value columns per axis and unit length that carry a position through the kernel.
+_COLUMNS_PER_UNIT = 8
 
 
 def gaussian_augment(q, k):
@@ -68,54 +40,61 @@ def gaussian_memory_efficient_attn(q, k, v, **kwargs):
     return attn_out
 
 
-def gaussian_flash_attn(q, k, v, **kwargs):
-    # B, num_seq, H, C_ -> B, H, num_seq, C_
-    q = q.transpose(1, 2)
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
+def gaussian_located_attn(
+    q: Tensor, k: Tensor, v: Tensor, kpos: Tensor, attention: Callable[..., Tensor]
+) -> tuple[Tensor, Tensor]:
+    """The Gaussian attention over ``v`` and the position every head attends to, both from
+    the same kernel call.
 
-    v_padding = q.shape[-1] - v.shape[-1] + 8
-    v_filler = torch.zeros(*v.shape[:-1], v_padding, dtype=v.dtype, device=v.device)
-    q_prime, k_prime = gaussian_augment(q, k)
-    attn_out = flash_attention(
-        q_prime,
-        k_prime,
-        torch.cat([v, v_filler], dim=-1),
-        scale=1 / q.shape[-1],
-        **kwargs,
-    )
+    With ``A`` a query's attention weights, ``c_k`` the position of key ``k`` and ``o`` an
+    offset, the value column ``c_k - o`` comes out as
 
-    return attn_out[..., :-v_padding] if v_padding else attn_out
+        y(o) = sum_k A_k (c_k - o) = m - o,    m = sum_k A_k c_k,
 
-
-def gaussian_fa4_attn(q: Tensor, k: Tensor, values: list[Tensor]) -> list[Tensor]:
-    """The Gaussian attention of ``gaussian_flash_attn`` for every value stream at once.
-
-    The streams share one attention matrix, and attention is linear in the values, so
-    they are concatenated along the head width, attended together and split again --
-    exact, and one FlashAttention-4 call per group instead of one per stream. Groups are
-    packed up to the augmented query width, so each call keeps equal query and value
-    widths, the shape the current kernel runs at. Inputs are fp32 and are cast to bf16 for
-    the kernel like ``flash_attention``; the augmentation happens before the cast.
+    since the weights sum to one: a line in ``o`` that crosses zero at the attended
+    position ``m``. The kernel rounds a value in proportion to its size, so ``m`` is read
+    off the columns on either side of the crossing, where the values are smallest; their
+    ratio also cancels a sum of weights that rounding moves off one.
 
     Args:
         q: Queries ``(B, N, H, C)``.
         k: Keys ``(B, M, H, C)``.
-        values: Streams ``(B, M, H, Ci)`` of any widths.
+        v: Values ``(B, M, H, C)``.
+        kpos: Positions of the keys ``(B, M, axes)``, on two axes or three.
+        attention: Dense attention over ``(B, N, H, D)`` tokens and a logit scale.
 
     Returns:
-        One ``(B, N, H * Ci)`` fp32 tensor per stream, in the order given.
+        The attended values ``(B, N, H, C)`` and positions ``(B, N, H, axes)``.
     """
-    q_prime, k_prime = gaussian_augment(q, k)
-    q_prime, k_prime = q_prime.bfloat16(), k_prime.bfloat16()
-    widths = [v.shape[-1] for v in values]
-    outputs: list[Tensor] = []
-    for group in _pack_streams(widths, q_prime.shape[-1]):
-        packed = torch.cat([values[i].bfloat16() for i in group], dim=-1)
-        out = fa4.attention(q_prime, k_prime, packed, softmax_scale=1 / q.shape[-1])
-        parts = out.float().split([widths[i] for i in group], dim=-1)
-        outputs.extend(part.reshape(*part.shape[:2], -1) for part in parts)
-    return outputs
+    low, high = _SPANS[kpos.shape[-1]]
+    count = int(_COLUMNS_PER_UNIT * (high - low))
+    offsets = torch.linspace(low, high, count, dtype=kpos.dtype, device=kpos.device)
+    lines = (kpos[..., None] - offsets).flatten(-2)
+    values = torch.cat([v, lines[:, :, None].expand(-1, -1, v.shape[2], -1)], dim=-1)
+    # The kernels take queries, keys and values of one width; zero columns change no product.
+    width = values.shape[-1]
+    q_prime, k_prime = (F.pad(x, (0, width - x.shape[-1])) for x in gaussian_augment(q, k))
+    out = attention(q_prime, k_prime, values, softmax_scale=1 / q.shape[-1])
+    attended, lines = out.split([v.shape[-1], lines.shape[-1]], dim=-1)
+    positions = _crossing(lines.unflatten(-1, (-1, count)), offsets)
+    return attended, positions
+
+
+def _crossing(lines: Tensor, offsets: Tensor) -> Tensor:
+    """Where the falling lines sampled at ``offsets`` cross zero, from the sample before the
+    crossing and the one after it; beyond the samples from the last and the first, whose
+    wide base keeps the rounding of such large values small.
+
+    Args:
+        lines: Samples ``(..., J)`` of every line.
+        offsets: Offsets ``(J,)``, ascending.
+    """
+    positive = (lines > 0).sum(-1, keepdim=True)
+    before, after = (positive - 1) % len(offsets), positive % len(offsets)
+    above, below = lines.gather(-1, before), lines.gather(-1, after)
+    width = offsets[after] - offsets[before]
+    crossing = offsets[before] + width * above / (above - below)
+    return crossing.squeeze(-1)
 
 
 def _split_and_concat_multi_head(tensors, H):
@@ -142,38 +121,3 @@ def _recover_concat_multi_head(concat_tensor, dim_per_head):
         offset += _dim
 
     return tensors
-
-
-def get_superpoint_mapping(points, mapping=None):
-    mapping = (
-        torch.arange(points.coord.shape[0], device=points.feat.device)
-        if mapping is None
-        else mapping
-    )
-    if "pooling_parent" in points.keys():
-        return get_superpoint_mapping(
-            points["pooling_parent"], mapping[points["pooling_inverse"]]
-        )
-    return mapping
-
-
-def _pack_streams(widths: list[int], limit: int) -> list[list[int]]:
-    """Consecutive groups of stream indices whose widths sum to at most ``limit``.
-
-    A stream wider than ``limit`` forms a group of its own.
-
-    Args:
-        widths: Head width of every stream, in order.
-        limit: Largest total width of one group.
-    """
-    groups: list[list[int]] = []
-    current: list[int] = []
-    used = 0
-    for index, width in enumerate(widths):
-        if current and used + width > limit:
-            groups.append(current)
-            current, used = [], 0
-        current.append(index)
-        used += width
-    groups.append(current)
-    return groups

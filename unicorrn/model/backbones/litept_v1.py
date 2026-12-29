@@ -686,17 +686,16 @@ class Embedding(PointModule):
             self.stem.add(act_layer(), name="act")
 
     def forward(self, point: Point) -> Point:
-        """Embed the cloud's features, in single precision while the model trains.
+        """Embed the cloud's features in single precision.
 
-        The stem's backward holds the encoder's largest gradients, the first to overflow
-        half precision under a scaled loss; inference keeps the ambient precision.
+        They hold raw coordinates, which half precision would move, and the stem's backward
+        holds the encoder's largest gradients, the first to overflow half precision under a
+        scaled loss.
 
         Args:
             point: The sparsified cloud.
         """
-        if self.training:
-            return in_single_precision(self.stem, point)
-        return self.stem(point)
+        return in_single_precision(self.stem, point)
 
 
 class LitePT(PointModule):
@@ -1004,7 +1003,9 @@ class LitePT_Encoder(LitePT):
         }
 
     def forward(self, pcd, **kwargs):
-        pcd["feat"] = self.input_project(pcd["feat"])
+        # The features hold raw coordinates, which half precision would move.
+        with torch.autocast(device_type=pcd["feat"].device.type, enabled=False):
+            pcd["feat"] = self.input_project(pcd["feat"].float())
         # UniCorrn hands the backbone an int32 grid; LitePT needs int64 because
         # GridPooling packs the batch index as ``grid_coord | batch << 48`` and
         # PointROPE indexes its rotary tables with the same coordinates.
